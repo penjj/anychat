@@ -83,6 +83,10 @@ struct App {
     /// A summon arrived before the animation finished. Remembered instead of
     /// dropped: otherwise ⌥Space during startup would do nothing at all.
     wants_visible: std::sync::atomic::AtomicBool,
+    /// Bumped on every explicit summon. A blur handler spawned before the
+    /// summon checks it so a stale 400ms-delayed hide cannot eat the window
+    /// that was just woken from another app.
+    summon_seq: std::sync::atomic::AtomicU64,
     /// A new version that has been found, and whether its payload is already on
     /// disk waiting for a relaunch. Shared with the rail so the banner reflects
     /// the real state rather than a copy that can drift.
@@ -237,6 +241,26 @@ fn save_layout(app: &tauri::AppHandle, layout: &Layout) {
         if let Ok(json) = serde_json::to_string_pretty(layout) {
             let _ = std::fs::write(path, json);
         }
+    }
+}
+
+/// One-shot marker for the launch film. Written after the first install's
+/// splash opens, so every later cold start goes straight to the window.
+fn splash_seen_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    Some(data_root(app)?.join("splash-seen"))
+}
+
+fn should_play_splash(app: &tauri::AppHandle) -> bool {
+    // No data root means we cannot persist the marker; skip rather than replay
+    // the film on every launch.
+    splash_seen_path(app)
+        .map(|p| !p.exists())
+        .unwrap_or(false)
+}
+
+fn mark_splash_seen(app: &tauri::AppHandle) {
+    if let Some(path) = splash_seen_path(app) {
+        let _ = std::fs::write(path, b"1");
     }
 }
 
@@ -789,14 +813,23 @@ mod win_env {
     static ENV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     pub fn publish(env: &ICoreWebView2Environment) {
-        // First writer wins. Later children hold the same environment, so a
-        // second store would be the same pointer anyway.
-        let _ = ENV.compare_exchange(
-            0,
-            env.as_raw() as usize,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        // Keep one permanent reference for the process. `ENV` holds a raw
+        // pointer because COM interfaces are not `Send`, so without an owned
+        // reference the environment can die when the last content webview is
+        // reclaimed -- and the next summon hands out a dangling pointer.
+        let owned = env.to_owned();
+        let raw = owned.as_raw() as usize;
+        if ENV
+            .compare_exchange(
+                0,
+                raw,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            std::mem::forget(owned);
+        }
     }
 
     pub fn get() -> Option<ICoreWebView2Environment> {
@@ -835,6 +868,36 @@ fn with_shared_environment<R: tauri::Runtime>(
         None => builder,
     }
 }
+
+/// Disables GPU-backed rendering in third-party tool pages.
+///
+/// Some chat sites spin up WebGL/WebGPU engines whose buffers and decoded
+/// textures stay resident in the webview process for gigabytes. Returning null
+/// from `getContext` is the same result as a machine without WebGL, so pages
+/// take their existing fallback instead of throwing; 2D canvas is untouched.
+const WEBGL_BLOCK_SCRIPT: &str = r#"(function () {
+  var GL_TYPES = { webgl: 1, 'experimental-webgl': 1, webgl2: 1 };
+  function block(proto) {
+    if (!proto || !proto.getContext) return;
+    var original = proto.getContext;
+    proto.getContext = function (type) {
+      if (GL_TYPES[String(type).toLowerCase()]) {
+        window.__ANYCHAT_WEBGL_BLOCKED__ = (window.__ANYCHAT_WEBGL_BLOCKED__ || 0) + 1;
+        return null;
+      }
+      return original.apply(this, arguments);
+    };
+  }
+  block(window.HTMLCanvasElement && window.HTMLCanvasElement.prototype);
+  block(window.OffscreenCanvas && window.OffscreenCanvas.prototype);
+  try { window.WebGLRenderingContext = undefined; } catch (_) {}
+  try { window.WebGL2RenderingContext = undefined; } catch (_) {}
+  try {
+    if (navigator && 'gpu' in navigator) {
+      Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true });
+    }
+  } catch (_) {}
+})();"#;
 
 fn build_tool_webview(app: &tauri::AppHandle, id: &str) -> Option<Webview> {
     let tool = tools::get(id)?;
@@ -902,6 +965,8 @@ fn build_tool_webview(app: &tauri::AppHandle, id: &str) -> Option<Webview> {
     // a chat must not navigate the chat away, while the site's own routes must
     // keep working. Same-registrable-domain links are left entirely alone, so
     // the SPA routing of every site is unaffected.
+    builder = builder.initialization_script(WEBGL_BLOCK_SCRIPT);
+
     // Paint witness. `Webview` has no visibility query, so the only way to tell
     // a loaded-but-blank page from a rendered one is to ask the document. The
     // white-screen regression is exactly this: the view is on screen, the title
@@ -1418,6 +1483,8 @@ fn clamp_to_screens(window: &tauri::Window) {
 }
 
 fn show_window(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    app.state::<App>().summon_seq.fetch_add(1, SeqCst);
     if let Some(window) = app.get_window("main") {
         if window.is_visible().unwrap_or(false) {
             // Already on screen: still the only place a deferred content view
@@ -1996,8 +2063,15 @@ fn on_window_hidden(app: &tauri::AppHandle) {
 /// live gate's `simulate_blur` command so the check exercises this exact code
 /// path. Reading the window's live `is_always_on_top` rather than the saved
 /// layout keeps the decision in sync with a pin the user just toggled.
-fn blur_auto_hide(app: &tauri::AppHandle, assume_blurred: bool) {
+fn blur_auto_hide(app: &tauri::AppHandle, assume_blurred: bool, blur_seq: u64) {
     let Some(w) = app.get_window("main") else { return };
+    // A summon after this blur event already cancelled the pending hide. The
+    // live gate forces the check directly and has no real blur to pair with.
+    if !assume_blurred
+        && app.state::<App>().summon_seq.load(std::sync::atomic::Ordering::SeqCst) != blur_seq
+    {
+        return;
+    }
     // The window may have regained focus in the meantime. `assume_blurred` is
     // the live gate asking to exercise the suppression rules directly: a
     // headless runner has no second window to click into, so it cannot produce
@@ -2871,7 +2945,7 @@ fn run_probe_command(h: tauri::AppHandle, cmd: String) {
                     // without needing a real focus change -- a headless runner has
                     // no other window to click into.
                     "simulate_blur" => {
-                        blur_auto_hide(&h, true);
+                        blur_auto_hide(&h, true, 0);
                         let visible = h
                             .get_window("main")
                             .and_then(|w| w.is_visible().ok())
@@ -3576,6 +3650,7 @@ fn main() {
             last_shown: std::sync::Mutex::new(std::collections::HashMap::new()),
             menu_open: std::sync::atomic::AtomicBool::new(false),
             wants_visible: std::sync::atomic::AtomicBool::new(false),
+            summon_seq: std::sync::atomic::AtomicU64::new(0),
             update_ready: std::sync::Mutex::new(None),
             ready: std::sync::atomic::AtomicBool::new(false),
             pending_bytes: std::sync::Mutex::new(None),
@@ -3774,7 +3849,8 @@ fn main() {
             let skip_splash = std::env::var("ANYCHAT_SMOKE").is_ok()
                 || std::env::var("ANYCHAT_PROBE").is_ok()
                 || std::env::var("ANYCHAT_NO_SPLASH").is_ok()
-                || devtools_session;
+                || devtools_session
+                || !should_play_splash(&handle);
             if !skip_splash {
                 let monitor = handle
                     .get_window("main")
@@ -3788,6 +3864,8 @@ fn main() {
                     if devtools_session || std::env::var("ANYCHAT_DEMO_SHOW").is_ok() {
                         show_window(&handle);
                     }
+                } else {
+                    mark_splash_seen(&handle);
                 }
             } else {
                 // No splash: behave exactly as it did before it existed.
@@ -3851,12 +3929,13 @@ fn main() {
                         return;
                     }
                     let app = window.app_handle().clone();
+                    let blur_seq = app.state::<App>().summon_seq.load(std::sync::atomic::Ordering::SeqCst);
                     // Deferred: focus bounces while a native popup or a menu is
                     // being torn down, and hiding on the first blur would close
                     // the window the user is still working in.
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(400));
-                        blur_auto_hide(&app, false);
+                        blur_auto_hide(&app, false, blur_seq);
                     });
                 }
                 tauri::WindowEvent::Resized(_) => {
