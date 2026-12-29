@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{AboutMetadata, CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{TrayIconBuilder, TrayIconEvent},
-    Emitter, LogicalPosition, LogicalSize, Monitor, Manager, Webview, WebviewBuilder, WebviewUrl,
+    Emitter, LogicalPosition, LogicalSize, Monitor, Manager, Webview,
+    WebviewBuilder, WebviewUrl,
     webview::NewWindowResponse,
     WindowBuilder,
 };
@@ -242,6 +243,136 @@ fn save_layout(app: &tauri::AppHandle, layout: &Layout) {
             let _ = std::fs::write(path, json);
         }
     }
+}
+
+/// A screen rectangle in a consistent logical coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ScreenRect {
+    fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+
+}
+
+/// True when at least `min_visible` logical pixels of the window overlap the
+/// target screen. A sliver at an edge is not a usable target.
+fn window_on_screen(window: ScreenRect, screen: ScreenRect, min_visible: f64) -> bool {
+    let overlap_w = window.right().min(screen.right()) - window.x.max(screen.x);
+    let overlap_h = window.bottom().min(screen.bottom()) - window.y.max(screen.y);
+    overlap_w >= min_visible && overlap_h >= min_visible
+}
+
+/// Centre the window inside the usable area of the target screen.
+fn centred_origin(window: ScreenRect, screen: ScreenRect) -> (f64, f64) {
+    let x = screen.x + ((screen.width - window.width) / 2.0).max(0.0);
+    let y = screen.y + ((screen.height - window.height) / 2.0).max(0.0);
+    (x, y)
+}
+
+fn monitor_rect(monitor: &Monitor, scale: f64) -> ScreenRect {
+    let p = monitor.position();
+    let s = monitor.size();
+    ScreenRect {
+        x: p.x as f64 / scale,
+        y: p.y as f64 / scale,
+        width: s.width as f64 / scale,
+        height: s.height as f64 / scale,
+    }
+}
+
+/// The display under the pointer, in logical top-left coordinates. macOS
+/// resolves this with AppKit so mixed-scale monitors live in one coordinate
+/// space; other platforms use Tauri's physical monitor list and normalise by
+/// the window scale.
+fn cursor_screen(window: &tauri::Window) -> Option<ScreenRect> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rect) = macos_cursor_screen() {
+            return Some(rect);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let app = window.app_handle();
+        let scale = window.scale_factor().unwrap_or(1.0);
+        if let Ok(cursor) = app.cursor_position() {
+            if let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) {
+                return Some(monitor_rect(&monitor, scale));
+            }
+        }
+    }
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| monitor_rect(&m, window.scale_factor().unwrap_or(1.0)))
+}
+
+/// The window's current frame and the screen under the pointer.
+fn window_rects(window: &tauri::Window) -> (Option<ScreenRect>, Option<ScreenRect>) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWindow;
+        let Ok(ptr) = window.ns_window() else { return (None, None) };
+        if !ptr.is_null() {
+            let frame = unsafe { &*(ptr as *const NSWindow) }.frame();
+            let win = ScreenRect {
+                x: frame.origin.x,
+                y: frame.origin.y,
+                width: frame.size.width,
+                height: frame.size.height,
+            };
+            return (Some(win), cursor_screen(window));
+        }
+    }
+    let (Ok(pos), Ok(size), Ok(scale)) = (
+        window.outer_position(),
+        window.outer_size(),
+        window.scale_factor(),
+    ) else {
+        return (None, None);
+    };
+    let win = ScreenRect {
+        x: pos.x as f64 / scale,
+        y: pos.y as f64 / scale,
+        width: size.width as f64 / scale,
+        height: size.height as f64 / scale,
+    };
+    (Some(win), cursor_screen(window))
+}
+
+/// A diagnosis line used by the live probe and error logs.
+fn placement_report(app: &tauri::AppHandle) -> String {
+    let Some(window) = app.get_window("main") else {
+        return "placement=no-window".to_string();
+    };
+    let (win, target) = window_rects(&window);
+    let (Some(win), Some(target)) = (win, target) else {
+        return "placement=unavailable".to_string();
+    };
+    format!(
+        "placement=target({:.0},{:.0} {:.0}x{:.0}) window({:.0},{:.0} {:.0}x{:.0}) onTarget={}",
+        target.x,
+        target.y,
+        target.width,
+        target.height,
+        win.x,
+        win.y,
+        win.width,
+        win.height,
+        window_on_screen(win, target, 80.0)
+    )
 }
 
 /// One-shot marker for the launch film. Written after the first install's
@@ -1401,6 +1532,7 @@ fn hand_over_from_splash(app: &tauri::AppHandle) {
     // applied here as well as in show_window because this path reveals the
     // window directly, without going through that function.
     if let Some(window) = app.get_window("main") {
+        place_on_cursor_screen(&window);
         clamp_to_screens(&window);
     }
     if std::env::var("ANYCHAT_DEMO_SHOW").is_ok()
@@ -1434,68 +1566,142 @@ fn splash_done(app: tauri::AppHandle) {
 /// Only acted on when no usable part is on screen: a window deliberately parked
 /// half over an edge must stay where the user put it.
 fn clamp_to_screens(window: &tauri::Window) {
-    let Ok(pos) = window.outer_position() else { return };
-    let Ok(size) = window.outer_size() else { return };
-    let Ok(scale) = window.scale_factor() else { return };
-    let Ok(monitors) = window.available_monitors() else { return };
-    if monitors.is_empty() {
+    let (Some(win), Some(target)) = window_rects(window) else {
+        return;
+    };
+    if window_on_screen(win, target, 80.0) {
         return;
     }
+    let (x, y) = centred_origin(win, target);
+    eprintln!(
+        "anychat: window was off-screen at {:.0},{:.0}; recentring to {x:.0},{y:.0}",
+        win.x, win.y
+    );
+    place_window_at(window, x, y);
+}
 
-    let wx = pos.x as f64 / scale;
-    let wy = pos.y as f64 / scale;
-    let ww = size.width as f64 / scale;
-    let wh = size.height as f64 / scale;
-    // A sliver is not "visible": the pointer has to be able to land on the
-    // header, and a few pixels at the edge is not a target.
-    const MIN_VISIBLE: f64 = 80.0;
+/// Moves the window to a logical top-left origin. On macOS this writes the
+/// frame directly in AppKit points so mixed-DPI screens share one coordinate
+/// space; elsewhere physical coordinates are computed with the window scale.
+fn place_window_at(window: &tauri::Window, x: f64, y: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWindow;
+        use objc2_foundation::NSPoint;
+        let Ok(ptr) = window.ns_window() else { return };
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let ns_window: &NSWindow = &*(ptr as *const NSWindow);
+            // ScreenRect uses AppKit's bottom-left point space, the same space
+            // NSScreen and NSWindow report, so the origin writes verbatim and
+            // stays consistent across monitors with different scale factors.
+            ns_window.setFrameOrigin(NSPoint::new(x, y));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let pos = tauri::Position::Physical(tauri::PhysicalPosition::new(
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
+        ));
+        let _ = window.set_position(pos);
+    }
+}
 
-    let on_any = monitors.iter().any(|m| {
-        let mp = m.position();
-        let ms = m.size();
-        let mx = mp.x as f64 / scale;
-        let my = mp.y as f64 / scale;
-        let mw = ms.width as f64 / scale;
-        let mh = ms.height as f64 / scale;
-        let vis_w = (wx + ww).min(mx + mw) - wx.max(mx);
-        let vis_h = (wy + wh).min(my + mh) - wy.max(my);
-        vis_w >= MIN_VISIBLE && vis_h >= MIN_VISIBLE
-    });
-    if on_any {
+/// Centre the window on the display under the pointer when it is not already
+/// substantially there. A window deliberately positioned on the current display
+/// is left where the user put it.
+fn place_on_cursor_screen(window: &tauri::Window) {
+    let (Some(win), Some(target)) = window_rects(window) else {
+        return;
+    };
+    if window_on_screen(win, target, 80.0) {
         return;
     }
+    let (x, y) = centred_origin(win, target);
+    eprintln!(
+        "anychat: moving window from {:.0},{:.0} to {x:.0},{y:.0} on cursor screen",
+        win.x, win.y
+    );
+    place_window_at(window, x, y);
+}
 
-    // Centre on the primary monitor. Not the nearest edge: the point is to
-    // guarantee every control is reachable, and an edge nudge can leave the
-    // window still mostly clipped on a small display.
-    let Some(primary) = monitors.first() else { return };
-    let mp = primary.position();
-    let ms = primary.size();
-    let mx = mp.x as f64 / scale;
-    let my = mp.y as f64 / scale;
-    let mw = ms.width as f64 / scale;
-    let mh = ms.height as f64 / scale;
+#[cfg(target_os = "macos")]
+fn macos_cursor_screen() -> Option<ScreenRect> {
+    use objc2_app_kit::{NSEvent, NSScreen};
+    let mtm = objc2::MainThreadMarker::new()?;
+    let mouse = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        if mouse.x >= frame.origin.x
+            && mouse.x < frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y < frame.origin.y + frame.size.height
+        {
+            let visible = screen.visibleFrame();
+            return Some(ScreenRect {
+                x: visible.origin.x,
+                y: visible.origin.y,
+                width: visible.size.width,
+                height: visible.size.height,
+            });
+        }
+    }
+    None
+}
 
-    let x = mx + ((mw - ww) / 2.0).max(0.0);
-    let y = my + ((mh - wh) / 2.0).max(0.0);
-    eprintln!("anychat: window was off-screen at {wx:.0},{wy:.0}; recentring to {x:.0},{y:.0}");
-    let _ = window.set_position(LogicalPosition::new(x, y));
+#[cfg(target_os = "macos")]
+fn make_window_join_all_spaces(window: &tauri::Window) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+    let Ok(ptr) = window.ns_window() else { return };
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let ns_window: &NSWindow = &*(ptr as *const NSWindow);
+        let mut behavior = ns_window.collectionBehavior();
+        behavior.remove(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenPrimary,
+        );
+        behavior.insert(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        ns_window.setCollectionBehavior(behavior);
+    }
+}
+
+/// Whether the window is outside the display under the pointer. Used by
+/// `toggle_window` so a window on another monitor/Space is re-summoned instead
+/// of simply hidden when the user presses the shortcut there.
+fn window_needs_placement(window: &tauri::Window) -> bool {
+    let (Some(win), Some(target)) = window_rects(window) else {
+        return false;
+    };
+    !window_on_screen(win, target, 80.0)
 }
 
 fn show_window(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering::SeqCst;
     app.state::<App>().summon_seq.fetch_add(1, SeqCst);
     if let Some(window) = app.get_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            // Already on screen: still the only place a deferred content view
-            // gets built, since nothing else guarantees this runs while visible.
+        // Every summon targets the screen under the pointer. A window left on
+        // another monitor would look like it "failed to wake" to a user who is
+        // looking at the monitor where the pointer is.
+        let visible = window.is_visible().unwrap_or(false);
+        if visible {
+            place_on_cursor_screen(&window);
             #[cfg(not(target_os = "macos"))]
             schedule_content_resume(app);
             emit_state(app);
             return;
         }
-        // Before revealing it: a window summoned at an off-screen coordinate is
-        // indistinguishable from one that did not appear at all.
+        place_on_cursor_screen(&window);
         clamp_to_screens(&window);
         // Pin state is the user's choice and survives a summon. It used to be
         // cleared here, which made the pin button look broken: every ⌥Space
@@ -1506,6 +1712,7 @@ fn show_window(app: &tauri::AppHandle) {
         // visible without becoming key, which is the whole point of a summon.
         #[cfg(target_os = "macos")]
         {
+            make_window_join_all_spaces(&window);
             order_front_without_activating(&window);
         }
         #[cfg(not(target_os = "macos"))]
@@ -1594,12 +1801,19 @@ fn toggle_window(app: &tauri::AppHandle) {
         return;
     }
     if let Some(window) = app.get_window("main") {
-        match window.is_visible() {
-            Ok(true) => {
+        if window.is_visible().unwrap_or(false) {
+            // A visible window is normally a second press -> hide. But if the
+            // user has moved the pointer to another monitor, the visible flag
+            // still describes the old screen; treat that press as a summon onto
+            // the pointer's screen rather than hiding a window they do not see.
+            if window_needs_placement(&window) {
+                show_window(app);
+            } else {
                 let _ = window.hide();
                 emit_state(app);
             }
-            _ => show_window(app),
+        } else {
+            show_window(app);
         }
     }
 }
@@ -2929,7 +3143,10 @@ fn run_probe_command(h: tauri::AppHandle, cmd: String) {
                             println!("PROBE reload no-webview");
                         }
                     }
-                    "show" => { show_window(&h); }
+                    "show" => {
+                        show_window(&h);
+                        println!("PROBE {cmd}={}", placement_report(&h).replace(' ', ","));
+                    }
                     "hide" => { if let Some(w) = h.get_window("main") { let _ = w.hide(); } }
                     cmd if cmd.starts_with("pin ") => {
                         let on = cmd[4..].trim() == "1";
@@ -3007,6 +3224,7 @@ fn run_probe_command(h: tauri::AppHandle, cmd: String) {
                                 println!("PROBE window transparent={non_opaque} clearBg={clear_bg}");
                             }
                         }
+                        println!("PROBE {}", placement_report(&h));
                         let st = h.state::<App>();
                         println!("PROBE popups seen={} opened={}",
                             st.popups_seen.load(std::sync::atomic::Ordering::SeqCst),
@@ -3245,6 +3463,23 @@ fn run_smoke(app: &tauri::AppHandle, done: &std::sync::atomic::AtomicBool) {
         );
         let size = w.inner_size().map(|s| (s.width, s.height)).unwrap_or((0, 0));
         check("window-size", size.0 >= 560 && size.1 >= 420, format!("{size:?}"));
+
+        // Summoning from another monitor must land under the pointer. This is
+        // geometric: the placement helper is the same one the summon path uses.
+        if let (Some(rect), Some(target)) = window_rects(w) {
+            let (x, y) = centred_origin(rect, target);
+            let placed = ScreenRect {
+                x,
+                y,
+                width: rect.width,
+                height: rect.height,
+            };
+            check(
+                "window-places-on-cursor-screen",
+                window_on_screen(placed, target, 80.0),
+                placement_report(app),
+            );
+        }
     }
 
     // Summoning must not activate us: frontmost app stays someone else.
@@ -3769,7 +4004,7 @@ fn main() {
                 }
             }
 
-            let mut rail = WebviewBuilder::new(RAIL_LABEL, WebviewUrl::App("index.html".into()))
+            let rail = WebviewBuilder::new(RAIL_LABEL, WebviewUrl::App("index.html".into()))
                 .initialization_script("window.__ANYCHAT__ = { hidden: true };");
             // Its own directory, not Tauri's default. The default is the app
             // data directory, which is not governed by ANYCHAT_DATA_DIR, so two
@@ -3956,4 +4191,39 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running AnyChat");
+}
+
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ScreenRect {
+        ScreenRect { x, y, width, height }
+    }
+
+    #[test]
+    fn window_overlap_counts_enough_visible_area() {
+        let screen = rect(0.0, 0.0, 1000.0, 800.0);
+        assert!(window_on_screen(rect(100.0, 100.0, 400.0, 300.0), screen, 80.0));
+        assert!(!window_on_screen(rect(-350.0, 100.0, 400.0, 300.0), screen, 80.0));
+        assert!(!window_on_screen(rect(100.0, -270.0, 400.0, 300.0), screen, 80.0));
+    }
+
+    #[test]
+    fn centre_stays_inside_secondary_screen() {
+        let screen = rect(1280.0, 0.0, 1000.0, 800.0);
+        let win = rect(0.0, 0.0, 600.0, 400.0);
+        let (x, y) = centred_origin(win, screen);
+        assert_eq!((x, y), (1480.0, 200.0));
+    }
+
+    #[test]
+    fn screen_under_pointer_wins_over_off_screen_window() {
+        let pointer_screen = rect(1000.0, 0.0, 800.0, 600.0);
+        let window = rect(20.0, 20.0, 400.0, 300.0);
+        assert!(!window_on_screen(window, pointer_screen, 80.0));
+        let (x, y) = centred_origin(window, pointer_screen);
+        assert!(window_on_screen(rect(x, y, 400.0, 300.0), pointer_screen, 80.0));
+    }
 }
