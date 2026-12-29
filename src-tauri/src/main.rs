@@ -4004,7 +4004,7 @@ fn main() {
                 }
             }
 
-            let rail = WebviewBuilder::new(RAIL_LABEL, WebviewUrl::App("index.html".into()))
+            let mut rail = WebviewBuilder::new(RAIL_LABEL, WebviewUrl::App("index.html".into()))
                 .initialization_script("window.__ANYCHAT__ = { hidden: true };");
             // Its own directory, not Tauri's default. The default is the app
             // data directory, which is not governed by ANYCHAT_DATA_DIR, so two
