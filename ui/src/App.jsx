@@ -180,7 +180,9 @@ function ToolMenu ({ menu, onClose, onReclaim, onReclaimAll }) {
  *  rail page can host them: the content area is a native child view above it.
  *
  *  The drag reports the offset from where it started, not per-move deltas, so a
- *  missed frame cannot accumulate rounding error.
+ *  missed frame cannot accumulate rounding error. The window frame is
+ *  snapshotted on pointer-down and sent with each move so the host applies that
+ *  cumulative offset to the original frame rather than compounding it.
  */
 const EDGES = [
   ['nw', { left: 0, top: 0, width: 18, height: 18, cursor: 'nwse-resize' }],
@@ -199,11 +201,12 @@ function ResizeEdges () {
   useEffect(() => {
     const move = (e) => {
       const s = state.current
-      if (!s) return
+      if (!s || !s.origin) return
       invoke('resize_window', {
         corner: s.corner,
         dx: e.screenX - s.x,
         dy: e.screenY - s.y,
+        origin: s.origin,
       }).catch(() => {})
     }
     const up = () => { state.current = null }
@@ -226,7 +229,13 @@ function ResizeEdges () {
       onPointerDown={(e) => {
         e.preventDefault()
         e.stopPropagation()
-        state.current = { corner, x: e.screenX, y: e.screenY }
+        const drag = { corner, x: e.screenX, y: e.screenY, origin: null }
+        state.current = drag
+        // Cumulative offset is measured from this press point, so the host
+        // needs the frame from before any move was applied.
+        invoke('resize_origin').then(origin => {
+          if (state.current === drag) drag.origin = origin
+        }).catch(() => {})
       }}
     />
   ))

@@ -44,6 +44,7 @@
     "menu-open",
     "menu-close",
     "set-pin",
+    "resize-origin",
     "resize-window",
     "set-theme",
     "set-shortcut",

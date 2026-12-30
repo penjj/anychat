@@ -2152,27 +2152,52 @@ fn menu_close(app: tauri::AppHandle) {
     }
 }
 
-/// Start an interactive window resize from a corner or edge.
+/// Logical outer frame at the moment an interactive resize drag starts.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct ResizeOrigin {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Snapshot the frame once at pointer-down.
 ///
 /// A `decorations(false)` window has its standard resize borders stripped by
 /// macOS, and the script-injected corner radius clips what is left, so the
 /// native corners became a target of a few pixels. This drives the geometry
-/// from the rail instead: the pointer position decides the new frame, and the
+/// from the rail instead: the pointer offset decides the new frame, and the
 /// window follows.
-///
-/// `corner` is one of nw/ne/sw/se/n/s/e/w. The anchor is the opposite corner,
-/// which stays put while the dragged one moves.
 #[tauri::command]
-fn resize_window(app: tauri::AppHandle, corner: String, dx: f64, dy: f64) -> Result<(), String> {
+fn resize_origin(app: tauri::AppHandle) -> Result<ResizeOrigin, String> {
     let window = app.get_window("main").ok_or("no window")?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let pos = window.outer_position().map_err(|e| e.to_string())?;
     let size = window.outer_size().map_err(|e| e.to_string())?;
+    Ok(ResizeOrigin {
+        x: pos.x as f64 / scale,
+        y: pos.y as f64 / scale,
+        w: size.width as f64 / scale,
+        h: size.height as f64 / scale,
+    })
+}
 
-    let mut x = pos.x as f64 / scale;
-    let mut y = pos.y as f64 / scale;
-    let mut w = size.width as f64 / scale;
-    let mut h = size.height as f64 / scale;
+/// Apply a cumulative pointer offset to the frame captured at pointer-down.
+///
+/// `corner` is one of nw/ne/sw/se/n/s/e/w; the opposite corner stays put.
+/// Computing from `origin` instead of the live window frame is essential:
+/// each move sends the *total* offset from where the drag began, so adding it
+/// to the already-resized window compounds the offset and the window grows
+/// faster than the cursor.
+#[tauri::command]
+fn resize_window(
+    app: tauri::AppHandle,
+    corner: String,
+    dx: f64,
+    dy: f64,
+    origin: ResizeOrigin,
+) -> Result<(), String> {
+    let window = app.get_window("main").ok_or("no window")?;
 
     const MIN_W: f64 = 420.0;
     const MIN_H: f64 = 320.0;
@@ -2202,6 +2227,36 @@ fn resize_window(app: tauri::AppHandle, corner: String, dx: f64, dy: f64) -> Res
     let max_w = max_w.filter(|v| *v > MIN_W).unwrap_or(f64::INFINITY);
     let max_h = max_h.filter(|v| *v > MIN_H).unwrap_or(f64::INFINITY);
 
+    let (x, y, w, h) = resize_frame(origin, &corner, dx, dy, max_w, max_h);
+
+    window
+        .set_size(LogicalSize::new(w, h))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_position(LogicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+
+    let mut layout = load_layout(&app);
+    layout.win_w = w;
+    layout.win_h = h;
+    save_layout(&app, &layout);
+    Ok(())
+}
+
+/// Pure geometry for an interactive resize: anchor the opposite corner, clamp
+/// size to [MIN, max], and move the origin only when the clamped edge moves.
+fn resize_frame(
+    origin: ResizeOrigin,
+    corner: &str,
+    dx: f64,
+    dy: f64,
+    max_w: f64,
+    max_h: f64,
+) -> (f64, f64, f64, f64) {
+    const MIN_W: f64 = 420.0;
+    const MIN_H: f64 = 320.0;
+    let ResizeOrigin { x, y, w, h } = origin;
+    let (mut x, mut y, mut w, mut h) = (x, y, w, h);
 
     if corner.contains('w') {
         let nw = (w - dx).clamp(MIN_W, max_w);
@@ -2217,19 +2272,7 @@ fn resize_window(app: tauri::AppHandle, corner: String, dx: f64, dy: f64) -> Res
     } else if corner.contains('s') {
         h = (h + dy).clamp(MIN_H, max_h);
     }
-
-    window
-        .set_size(LogicalSize::new(w, h))
-        .map_err(|e| e.to_string())?;
-    window
-        .set_position(LogicalPosition::new(x, y))
-        .map_err(|e| e.to_string())?;
-
-    let mut layout = load_layout(&app);
-    layout.win_w = w;
-    layout.win_h = h;
-    save_layout(&app, &layout);
-    Ok(())
+    (x, y, w, h)
 }
 
 /// Toggle pin-to-top from the rail.
@@ -3897,6 +3940,7 @@ fn main() {
             splash_stats,
             splash_done,
             set_pin,
+            resize_origin,
             resize_window,
             menu_open,
             menu_close,
@@ -4225,5 +4269,34 @@ mod placement_tests {
         assert!(!window_on_screen(window, pointer_screen, 80.0));
         let (x, y) = centred_origin(window, pointer_screen);
         assert!(window_on_screen(rect(x, y, 400.0, 300.0), pointer_screen, 80.0));
+    }
+
+    #[test]
+    fn cumulative_drag_offset_tracks_pointer_once_per_increment() {
+        // The drag sends the total offset from pointer-down on every move, all
+        // against the same origin. Repeated calls must match the pointer 1:1.
+        let origin = ResizeOrigin { x: 100.0, y: 80.0, w: 600.0, h: 400.0 };
+        let mut frame = (origin.x, origin.y, origin.w, origin.h);
+        for (dx, dy) in [(10.0, 10.0), (20.0, 20.0), (50.0, 30.0)] {
+            frame = resize_frame(origin, "se", dx, dy, 2000.0, 1500.0);
+            assert_eq!(frame, (100.0, 80.0, 600.0 + dx, 400.0 + dy));
+        }
+        for (dx, dy) in [(-10.0, -10.0), (-40.0, -25.0)] {
+            frame = resize_frame(origin, "nw", dx, dy, 2000.0, 1500.0);
+            assert_eq!(frame, (100.0 + dx, 80.0 + dy, 600.0 - dx, 400.0 - dy));
+        }
+    }
+
+    #[test]
+    fn resize_clamps_and_keeps_opposite_corner_fixed() {
+        let origin = ResizeOrigin { x: 100.0, y: 80.0, w: 600.0, h: 400.0 };
+        // Shrinking from nw stops at MIN_W/MIN_H while (x+w, y+h) stays (700, 480).
+        let (x, y, w, h) = resize_frame(origin, "nw", 1000.0, 1000.0, 2000.0, 1500.0);
+        assert_eq!((x, y, w, h), (700.0 - 420.0, 480.0 - 320.0, 420.0, 320.0));
+        let (x, _, w, _) = resize_frame(origin, "w", -1000.0, 0.0, 1000.0, 1500.0);
+        assert_eq!((x, w), (100.0 + 600.0 - 1000.0, 1000.0));
+        // Corner resize anchors the opposite corner on both axes at once.
+        let (x, y, w, h) = resize_frame(origin, "sw", 40.0, -30.0, 2000.0, 1500.0);
+        assert_eq!((x, y, w, h), (140.0, 80.0, 560.0, 370.0));
     }
 }

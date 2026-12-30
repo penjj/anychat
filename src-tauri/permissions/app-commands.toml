@@ -119,6 +119,11 @@ description = "Allows the rail to toggle pin-to-top for the main window."
 commands.allow = ["set_pin"]
 
 [[permission]]
+identifier = "resize-origin"
+description = "Allows the rail to snapshot the window frame at the start of an interactive resize."
+commands.allow = ["resize_origin"]
+
+[[permission]]
 identifier = "resize-window"
 description = "Allows the rail to drive an interactive window resize from the window corners and edges."
 commands.allow = ["resize_window"]
